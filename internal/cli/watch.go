@@ -100,6 +100,7 @@ func (a *App) startHub(ctx context.Context, cancel context.CancelCauseFunc, dir 
 	log := &events.DailyLog{Dir: dir, Retain: retain}
 	host, _ := os.Hostname()
 	hb := events.Heartbeat{PID: os.Getpid(), Host: host, StartedAt: time.Now().UTC()}
+	previous, _ := events.ReadHeartbeat(dir) // read before the first beat replaces it
 	beat := func() error {
 		hb.HeartbeatAt = time.Now().UTC()
 		hb.LastEventAt, hb.LastRevision = log.Snapshot()
@@ -136,7 +137,9 @@ func (a *App) startHub(ctx context.Context, cancel context.CancelCauseFunc, dir 
 		hb.StopReason = "stopped"
 		if err != nil {
 			hb.StopReason = err.Error()
-			notifyHubStopped(err)
+			if !repeatedStop(previous, hb.StopReason, time.Since(hb.StartedAt)) {
+				notifyHubStopped(err)
+			}
 		}
 		_ = beat()
 		_ = log.Close()
@@ -176,6 +179,12 @@ func checkHubOwnership(logDir string, direct bool) error {
 		"another watcher would consume events the hub's log never sees. Pass --direct to run one anyway")
 }
 
+// repeatedStop is true when launchd restarted the hub and it failed the same
+// way again at once, so the owner has already been told.
+func repeatedStop(previous *events.Heartbeat, reason string, ran time.Duration) bool {
+	return previous != nil && previous.StopReason == reason && ran < 2*time.Minute
+}
+
 // notifyHubStopped raises a macOS notification when the hub ends with an error,
 // so a dead hub does not go unnoticed. It names the reason only, never content.
 func notifyHubStopped(err error) {
@@ -187,5 +196,8 @@ func notifyHubStopped(err error) {
 		reason = reason[:180] + "…"
 	}
 	script := `display notification "` + reason + `" with title "LINE hub stopped" subtitle "launchd restarts it within a minute"`
-	_ = exec.Command("/usr/bin/osascript", "-e", script).Run()
+	// osascript can hang for good, and a hub that never exits is never restarted.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "/usr/bin/osascript", "-e", script).Run()
 }
